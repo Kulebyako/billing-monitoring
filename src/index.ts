@@ -10,6 +10,7 @@ import { requireAuth, isValidSession, COOKIE } from './auth.js';
 import { syncAll } from './sync.js';
 import { runReminders, startTelegramPolling } from './reminders.js';
 import { startMonitorAlerts, sendMonitorSummary } from './monitor-alerts.js';
+import { registerRecCardCallbacks } from './rec-cards.js';
 import { renderMetrics } from './metrics.js';
 
 const publicDir = path.join(ROOT_DIR, 'src', 'public');
@@ -90,6 +91,10 @@ if (cron.validate(config.monitorSummaryCron)) {
 } else {
   console.warn('[cron] invalid MONITOR_SUMMARY_CRON', config.monitorSummaryCron);
 }
+
+// Inline-keyboard clicks (recommendation cards) are handled by the same
+// polling loop as chat commands — register the handler before it starts.
+registerRecCardCallbacks();
 
 startMonitorAlerts();
 startTelegramPolling();

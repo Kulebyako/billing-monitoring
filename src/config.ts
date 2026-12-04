@@ -24,6 +24,15 @@ export const config = {
   credentialsKey: process.env.CREDENTIALS_KEY || '',
   telegramBotToken: process.env.TELEGRAM_BOT_TOKEN || '',
   telegramChatId: process.env.TELEGRAM_CHAT_ID || '',
+  /**
+   * Bot API base URL. Self-hosted Bot API and the smoke test's local stub point
+   * it elsewhere via `TELEGRAM_API_BASE`; production defaults to Telegram.
+   * Never log a composed URL — the bot token is part of the path.
+   */
+  telegramApiBase: (process.env.TELEGRAM_API_BASE || 'https://api.telegram.org').replace(
+    /\/+$/,
+    '',
+  ),
   victoriaMetricsUrl: (process.env.VICTORIAMETRICS_URL || '').replace(/\/$/, ''),
   monitorPollMs: Number(process.env.MONITOR_POLL_MS || 60_000),
   monitorDownTicks: Number(process.env.MONITOR_DOWN_TICKS || 2),

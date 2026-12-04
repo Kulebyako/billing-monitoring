@@ -17,6 +17,8 @@ export function initDb(): Db {
   db = new Database(DB_PATH);
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
+  // The rec-cards CLI may write while the server holds the DB open.
+  db.pragma('busy_timeout = 5000');
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS provider_accounts (
@@ -68,6 +70,30 @@ export function initDb(): Db {
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       expires_at TEXT NOT NULL
     );
+
+    -- Recommendation cards pushed by the external advisor agent. One row per
+    -- card; the Telegram message is edited in place when the decision changes.
+    -- Idempotent DDL (no migration framework, same style as the tables above).
+    CREATE TABLE IF NOT EXISTS rec_cards (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      signature TEXT NOT NULL,
+      severity TEXT NOT NULL DEFAULT 'warn',
+      title TEXT NOT NULL,
+      body TEXT NOT NULL DEFAULT '',
+      actions_json TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'open'
+        CHECK (status IN ('open', 'approved', 'declined', 'done', 'failed', 'superseded')),
+      chat_id TEXT,
+      message_id INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      decided_at TEXT,
+      result_text TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_rec_cards_chat_status
+      ON rec_cards(chat_id, status);
+    CREATE INDEX IF NOT EXISTS idx_rec_cards_status
+      ON rec_cards(status, id);
   `);
 
   return db;
@@ -162,4 +188,125 @@ export function updateServiceMeta(
     )
     .run(data.tag ?? cur.tag, data.notes ?? cur.notes, id);
   return getService(id);
+}
+
+// ---------------------------------------------------------------------------
+// Recommendation cards (Telegram «Делаем / Не делаем»)
+// ---------------------------------------------------------------------------
+
+export type RecCardStatus =
+  | 'open'
+  | 'approved'
+  | 'declined'
+  | 'done'
+  | 'failed'
+  | 'superseded';
+
+export const REC_CARD_STATUSES: readonly RecCardStatus[] = [
+  'open',
+  'approved',
+  'declined',
+  'done',
+  'failed',
+  'superseded',
+];
+
+export interface RecCardRow {
+  id: number;
+  signature: string;
+  severity: string;
+  title: string;
+  body: string;
+  actions_json: string;
+  status: RecCardStatus;
+  chat_id: string | null;
+  message_id: number | null;
+  created_at: string;
+  decided_at: string | null;
+  result_text: string | null;
+}
+
+export function insertRecCard(data: {
+  signature: string;
+  severity: string;
+  title: string;
+  body: string;
+  actionsJson: string;
+  chatId: string;
+}): number {
+  const info = getDb()
+    .prepare(
+      `INSERT INTO rec_cards (signature, severity, title, body, actions_json, status, chat_id)
+       VALUES (?, ?, ?, ?, ?, 'open', ?)`,
+    )
+    .run(data.signature, data.severity, data.title, data.body, data.actionsJson, data.chatId);
+  return Number(info.lastInsertRowid);
+}
+
+export function getRecCard(id: number): RecCardRow | undefined {
+  return getDb().prepare('SELECT * FROM rec_cards WHERE id = ?').get(id) as
+    | RecCardRow
+    | undefined;
+}
+
+/** Open cards of one chat, oldest first. */
+export function listOpenRecCards(chatId: string): RecCardRow[] {
+  return getDb()
+    .prepare(`SELECT * FROM rec_cards WHERE status = 'open' AND chat_id = ? ORDER BY id`)
+    .all(chatId) as RecCardRow[];
+}
+
+export function listRecCards(
+  statuses: RecCardStatus[] = ['open', 'approved'],
+  limit = 50,
+): RecCardRow[] {
+  if (statuses.length === 0) return [];
+  const placeholders = statuses.map(() => '?').join(', ');
+  return getDb()
+    .prepare(
+      `SELECT * FROM rec_cards WHERE status IN (${placeholders}) ORDER BY id DESC LIMIT ?`,
+    )
+    .all(...statuses, limit) as RecCardRow[];
+}
+
+export function updateRecCardMessage(id: number, chatId: string, messageId: number): void {
+  getDb()
+    .prepare('UPDATE rec_cards SET chat_id = ?, message_id = ? WHERE id = ?')
+    .run(chatId, messageId, id);
+}
+
+/** Idempotent: only a still-open card can be approved/declined. */
+export function setRecCardDecision(id: number, status: 'approved' | 'declined'): boolean {
+  const info = getDb()
+    .prepare(
+      `UPDATE rec_cards SET status = ?, decided_at = datetime('now')
+       WHERE id = ? AND status = 'open'`,
+    )
+    .run(status, id);
+  return info.changes > 0;
+}
+
+/** Attach the executor's outcome (`done`/`failed`) and its short report. */
+export function setRecCardResult(
+  id: number,
+  status: 'done' | 'failed',
+  resultText: string | null,
+): boolean {
+  const info = getDb()
+    .prepare(
+      `UPDATE rec_cards
+         SET status = ?,
+             result_text = ?,
+             decided_at = COALESCE(decided_at, datetime('now'))
+       WHERE id = ? AND status IN ('open', 'approved')`,
+    )
+    .run(status, resultText, id);
+  return info.changes > 0;
+}
+
+export function markRecCardSuperseded(id: number): boolean {
+  const info = getDb()
+    .prepare(`UPDATE rec_cards SET status = 'superseded' WHERE id = ? AND status = 'open'`)
+    .run(id);
+  return info.changes > 0;
 }
