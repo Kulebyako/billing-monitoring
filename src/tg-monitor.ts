@@ -4,13 +4,22 @@ import {
   b,
   bullet,
   code,
+  diffFleet,
   escMd,
   i,
   joinBlocks,
   kv,
+  loadLevel,
   nowMoscow,
-  section,
+  renderSummary,
   tracksBalance,
+  type FleetHostState,
+  type SummaryBilling,
+  type SummaryLoadRow,
+  type SummaryLowBalance,
+  type SummaryPayment,
+  type SummarySyncError,
+  type SummaryUfw,
 } from './tg-format.js';
 import { hostQueries, PROMQL } from './monitor-queries.js';
 import {
@@ -22,6 +31,7 @@ import {
   sampleHost,
   sampleNum,
   topN,
+  type VmQueryData,
 } from './vm.js';
 
 function daysUntil(dueAt: string | null): number | null {
@@ -33,41 +43,71 @@ function daysUntil(dueAt: string | null): number | null {
   return Math.round((due.getTime() - today.getTime()) / (24 * 60 * 60 * 1000));
 }
 
-function billingSnapshot(): {
-  urgent: number;
-  low: number;
-  syncErr: number;
-  urgentNames: string[];
-  lowNames: string[];
-  balances: string[];
-} {
+/** Billing data for the digest: one entry per actionable service, no duplicates. */
+function billingSnapshot(): SummaryBilling {
   const services = listServices().filter((s) => s.status !== 'missing' && s.status !== 'deleted');
-  const urgentList = services.filter((s) => {
-    const d = daysUntil(s.due_at);
-    return d != null && d <= 7;
-  });
-  const balanceServices = services.filter(
-    (s) => tracksBalance(s.provider) && s.balance != null,
-  );
-  const lowList = balanceServices.filter(
-    (s) => s.balance != null && s.balance <= config.balanceThreshold && s.balance >= 0,
-  );
-  const syncErr = listAccounts().filter((a) => a.last_error).length;
+  const payments: SummaryPayment[] = [];
+  const lowBalances: SummaryLowBalance[] = [];
+
+  for (const s of services) {
+    if (s.due_at) {
+      const days = daysUntil(s.due_at);
+      if (days != null && days <= 7) {
+        payments.push({
+          provider: s.provider,
+          name: s.name,
+          dueAt: s.due_at,
+          daysLeft: days,
+          amount: s.cost,
+          currency: s.currency,
+        });
+      }
+    }
+    if (
+      tracksBalance(s.provider) &&
+      s.balance != null &&
+      s.balance <= config.balanceThreshold &&
+      s.balance >= 0
+    ) {
+      lowBalances.push({
+        provider: s.provider,
+        name: s.name,
+        balance: s.balance,
+        currency: s.currency,
+        threshold: config.balanceThreshold,
+      });
+    }
+  }
+
+  const syncErrors: SummarySyncError[] = listAccounts()
+    .filter((a) => a.last_error)
+    .map((a) => ({ provider: a.provider, message: a.last_error as string }));
+
+  return { payments, lowBalances, syncErrors };
+}
+
+/** UFW totals for the last hour: overall sum, host count and the busiest hosts. */
+function ufwSnapshot(data: VmQueryData | undefined): SummaryUfw {
+  const rows = [...byHost(data).entries()]
+    .filter(([, value]) => Number.isFinite(value) && value > 0)
+    .map(([host, value]) => ({ host, count: Math.round(value) }));
+  rows.sort((a, b) => b.count - a.count || a.host.localeCompare(b.host));
   return {
-    urgent: urgentList.length,
-    low: lowList.length,
-    syncErr,
-    urgentNames: urgentList
-      .slice(0, 6)
-      .map((s) => `${s.name}${s.due_at ? ` · ${s.due_at}` : ''}`),
-    lowNames: lowList.map(
-      (s) => `${s.name}: ${s.balance}${s.currency ? ` ${s.currency}` : ''}`,
-    ),
-    balances: balanceServices.map(
-      (s) => `${s.provider}/${s.name}: ${s.balance}${s.currency ? ` ${s.currency}` : ''}`,
-    ),
+    total: rows.reduce((sum, row) => sum + row.count, 0),
+    hosts: rows.length,
+    top: rows.slice(0, 3),
   };
 }
+
+function firstRtt(data: VmQueryData | undefined): number | null {
+  const first = data?.result?.[0];
+  if (!first) return null;
+  const value = sampleNum(first);
+  return Number.isFinite(value) ? value : null;
+}
+
+/** Last digest fleet state — in-memory only, so a restart starts without a delta. */
+let fleetState: FleetHostState | null = null;
 
 async function requireVm() {
   if (!config.victoriaMetricsUrl) {
@@ -90,10 +130,10 @@ function statusIcon(ok: boolean | undefined): string {
   return ok ? '🟢' : '🔴';
 }
 
-function warnIcon(v: number | undefined, soft: number, hard: number): string {
-  if (v == null || !Number.isFinite(v)) return '';
-  if (v >= hard) return ' 🔴';
-  if (v >= soft) return ' 🟡';
+function warnIcon(v: number | null | undefined): string {
+  const level = loadLevel(v);
+  if (level === 'crit') return ' 🔴';
+  if (level === 'warn') return ' 🟡';
   return '';
 }
 
@@ -109,109 +149,74 @@ export async function formatHourlySummary(): Promise<string> {
 
 async function formatFleetReport(opts: { title: string; hourly: boolean }): Promise<string> {
   await requireVm();
-  const [probeData, nodeData, rttP50, rttP95, cpu, ram, disk, blocks] = await Promise.all([
-    queryVm(PROMQL.probe),
-    queryVm(PROMQL.nodeUp),
-    queryVm(PROMQL.rttP50),
-    queryVm(PROMQL.rttP95),
-    queryVm(PROMQL.cpu),
-    queryVm(PROMQL.ram),
-    queryVm(PROMQL.disk),
-    queryVm(PROMQL.ufwBlocks),
-  ]);
+  const [probeData, nodeData, rttP50Data, rttP95Data, cpuData, ramData, diskData, blocks] =
+    await Promise.all([
+      queryVm(PROMQL.probe),
+      queryVm(PROMQL.nodeUp),
+      queryVm(PROMQL.rttP50),
+      queryVm(PROMQL.rttP95),
+      queryVm(PROMQL.cpu),
+      queryVm(PROMQL.ram),
+      queryVm(PROMQL.disk),
+      queryVm(PROMQL.ufwBlocks),
+    ]);
 
   const probes = probeData?.result ?? [];
-  const icmpUp = probes.filter((s) => sampleNum(s) === 1);
-  const icmpDown = probes.filter((s) => sampleNum(s) === 0);
   const nodes = nodeData?.result ?? [];
-  const nodeUp = nodes.filter((s) => sampleNum(s) === 1);
+  const icmpDown = probes.filter((s) => sampleNum(s) === 0);
   const nodeDown = nodes.filter((s) => sampleNum(s) === 0);
+  const icmpDownHosts = icmpDown
+    .map((s) => sampleHost(s.metric))
+    .sort((a, b) => a.localeCompare(b));
+  const nodeDownHosts = nodeDown
+    .map((s) => sampleHost(s.metric))
+    .sort((a, b) => a.localeCompare(b));
 
-  const p50 = rttP50?.result?.[0] ? sampleNum(rttP50.result[0]) : undefined;
-  const p95 = rttP95?.result?.[0] ? sampleNum(rttP95.result[0]) : undefined;
+  // Union of probe/node series — hosts that reported anything in this snapshot.
+  const currentHosts = new Set<string>();
+  for (const s of [...probes, ...nodes]) currentHosts.add(sampleHost(s.metric));
+  const current: FleetHostState = {
+    hosts: [...currentHosts],
+    down: [...new Set([...icmpDownHosts, ...nodeDownHosts])],
+  };
+  const delta = diffFleet(fleetState, current);
+  // Only the hourly digest advances the baseline: /status never resets it.
+  if (opts.hourly) fleetState = current;
 
-  const bill = billingSnapshot();
-  const allOk = icmpDown.length === 0 && nodeDown.length === 0;
+  const cpu = byHost(cpuData);
+  const ram = byHost(ramData);
+  const disk = byHost(diskData);
+  const loadHosts = new Set<string>([
+    ...currentHosts,
+    ...cpu.keys(),
+    ...ram.keys(),
+    ...disk.keys(),
+  ]);
+  const load: SummaryLoadRow[] = [...loadHosts].map((host) => ({
+    host,
+    cpu: cpu.get(host) ?? null,
+    ram: ram.get(host) ?? null,
+    disk: disk.get(host) ?? null,
+  }));
 
-  const header = [
-    b(opts.title),
-    i(`${nowMoscow()} MSK`),
-    '',
-    `${escMd('ICMP')}  ${icmpUp.length}/${probes.length} ${statusIcon(icmpDown.length === 0)}`,
-    `${escMd('node')}  ${nodeUp.length}/${nodes.length} ${statusIcon(nodeDown.length === 0)}`,
-    `${escMd('RTT')}   p50 ${code(fmtMs(p50))} · p95 ${code(fmtMs(p95))}`,
-  ].join('\n');
-
-  const problemLines: string[] = [];
-  if (icmpDown.length) {
-    for (const s of icmpDown.sort((a, b) =>
-      sampleHost(a.metric).localeCompare(sampleHost(b.metric)),
-    )) {
-      problemLines.push(
-        bullet(`ICMP ${code(sampleHost(s.metric))} ${code(s.metric.instance || '—')}`),
-      );
-    }
-  }
-  if (nodeDown.length) {
-    for (const s of nodeDown.sort((a, b) =>
-      sampleHost(a.metric).localeCompare(sampleHost(b.metric)),
-    )) {
-      problemLines.push(bullet(`node ${code(sampleHost(s.metric))}`));
-    }
-  }
-  const problems = allOk
-    ? section('Проблемы', [`✅ ${escMd('всё в норме')}`])
-    : section('Проблемы', problemLines);
-
-  const hotCpu = topN(byHost(cpu), 3, true).filter((r) => r.value >= 70);
-  const hotRam = topN(byHost(ram), 3, true).filter((r) => r.value >= 80);
-  const hotDisk = topN(byHost(disk), 3, true).filter((r) => r.value >= 80);
-  const hotLines: string[] = [];
-  for (const r of hotCpu) {
-    hotLines.push(bullet(`CPU ${code(r.host)} ${code(fmtPct(r.value))}${warnIcon(r.value, 70, 90)}`));
-  }
-  for (const r of hotRam) {
-    hotLines.push(bullet(`RAM ${code(r.host)} ${code(fmtPct(r.value))}${warnIcon(r.value, 80, 90)}`));
-  }
-  for (const r of hotDisk) {
-    hotLines.push(
-      bullet(`disk ${code(r.host)} ${code(fmtPct(r.value))}${warnIcon(r.value, 80, 92)}`),
-    );
-  }
-  const hotspots = hotLines.length
-    ? section('Нагрузка', hotLines)
-    : section('Нагрузка', [`✅ ${escMd('без пиков')}`]);
-
-  const billLines: string[] = [
-    `${escMd('Оплаты ≤7д')}: ${bill.urgent}`,
-    `${escMd('Sync err')}: ${bill.syncErr}`,
-  ];
-  if (bill.urgentNames.length) {
-    billLines.push('');
-    for (const n of bill.urgentNames) billLines.push(bullet(escMd(n)));
-  }
-  if (bill.balances.length) {
-    billLines.push('');
-    billLines.push(i('Баланс hsvds / vpsville'));
-    for (const n of bill.balances) billLines.push(bullet(escMd(n)));
-  }
-  if (bill.lowNames.length) {
-    billLines.push('');
-    billLines.push(i('Низкий баланс'));
-    for (const n of bill.lowNames) billLines.push(bullet(escMd(n)));
-  }
-  const billing = section('Биллинг', billLines);
-
-  // UFW: metric is rolling last-hour count from journalctl on each host
-  const blockTop = topN(byHost(blocks), 5, true).filter((r) => r.value > 0);
-  const sec = blockTop.length
-    ? section(
-        'UFW blocks · последний час',
-        blockTop.map((r) => bullet(`${code(r.host)} ${code(String(Math.round(r.value)))}`)),
-      )
-    : '';
-
-  return joinBlocks([header, problems, hotspots, billing, sec]);
+  return renderSummary({
+    title: opts.title,
+    now: `${nowMoscow()} MSK`,
+    availability: {
+      icmpUp: probes.length - icmpDown.length,
+      icmpTotal: probes.length,
+      icmpDownHosts,
+      nodeUp: nodes.length - nodeDown.length,
+      nodeTotal: nodes.length,
+      nodeDownHosts,
+      rttP50: firstRtt(rttP50Data),
+      rttP95: firstRtt(rttP95Data),
+    },
+    load,
+    billing: billingSnapshot(),
+    ufw: ufwSnapshot(blocks),
+    delta,
+  });
 }
 
 export async function formatDown(): Promise<string> {
@@ -299,9 +304,9 @@ export async function formatHost(name: string): Promise<string> {
     [
       kv('ICMP', `${statusIcon(pingOk)} · RTT ${code(fmtMs(rtt))}`),
       kv('node', statusIcon(nodeOk)),
-      kv('CPU', `${code(fmtPct(cpu))}${warnIcon(cpu, 70, 90)}`),
-      kv('RAM', `${code(fmtPct(ram))}${warnIcon(ram, 80, 90)}`),
-      kv('disk', `${code(fmtPct(disk))}${warnIcon(disk, 80, 92)}`),
+      kv('CPU', `${code(fmtPct(cpu))}${warnIcon(cpu)}`),
+      kv('RAM', `${code(fmtPct(ram))}${warnIcon(ram)}`),
+      kv('disk', `${code(fmtPct(disk))}${warnIcon(disk)}`),
       kv('load1', code(fmtNum(load, 2))),
       kv('uptime', code(fmtUptime(boot))),
       kv('fail2ban', banned != null ? code(String(banned)) : escMd('—')),
