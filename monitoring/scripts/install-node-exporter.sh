@@ -43,6 +43,7 @@ ExecStart=/usr/local/bin/node_exporter \
   --collector.netdev \
   --collector.loadavg \
   --collector.uname \
+  --collector.stat \
   --collector.textfile \
   --collector.textfile.directory=/var/lib/node_exporter/textfile
 Restart=on-failure
